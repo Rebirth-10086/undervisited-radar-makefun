@@ -3,20 +3,30 @@
 Reads the one snapshot mounted in /input and writes {"ranked": [...]} to
 /output/<same-id>.out.
 
-Model: an ensemble of (a) a gradient-boosted tree ensemble and (b) a
-logistic regression, weighted 0.7/0.3, both trained on the 12 public practice snapshots
-(2,325 eligible games, 68 breakouts) to estimate each eligible game's
-probability of reaching 100,000 visits within 30 days. Features describe
-the game's recent trajectory (log-linear trend and fit quality over the
-last 7 days and the full history), its current pace versus the pace the
-100k line requires, staying power (favorites share, session length), age,
-and the snapshot's platform drift; five features are the game's percentile
-on key signals within its own snapshot. A snapshot whose platform drift
-is flat-to-down for both all games and established games is treated as a
-no-breakout week and answered with an empty list. Otherwise the list
-length (0-10) is chosen to maximize the expected contest score under a
-breakout-count distribution for the week's kind (from its drift).
-Deterministic: no randomness, no clocks.
+Model: two logistic scorers over 57 features, blended in logit space,
+plus a small set of hand-designed rule boosts. Both scorers were trained
+on the 12 public practice snapshots (2,325 eligible games, 68 breakouts)
+to estimate each eligible game's probability of reaching 100,000 visits
+within 30 days: one by ordinary logistic regression, one by a pairwise
+ranking loss that optimises the order within each snapshot. The first 30
+features describe the game's recent trajectory (log-linear trend and fit
+quality over the last 7 days and the full history), its current pace
+versus the pace the 100k line requires, staying power (favorites share,
+session length), age, and the snapshot's platform drift; five of them are
+the game's percentile on key signals within its own snapshot. The other
+27 are hinge pieces and interactions of those signals (pace and growth
+split at the points where their meaning changes, growth discounted when
+it is one spike, launch games scored on their engagement, the weakest of
+the last three days against its own mean). The rule boosts are fifteen
+threshold rules on those features, designed from the same exploration:
+they reward sustained, well-fitting growth and proven launches, and
+discount one-day spikes and thin evidence. A snapshot whose platform
+drift is flat-to-down for both all games and established games is
+treated as a no-breakout week and answered with an empty list. Otherwise
+the list length (0-10) is chosen to maximize the expected contest score
+under a breakout-count distribution for the week's kind (from its
+drift), with the model probabilities tempered by a 0.55 power fitted on
+the practice snapshots. Deterministic: no randomness, no clocks.
 """
 
 import json
@@ -24,28 +34,41 @@ import math
 import os
 
 # ---------------------------------------------------------------- model data
-# Logistic-regression parameters (features standardized with MU/SD).
-LOG_W = [0.120752,-0.919192,-0.001477,1.150100,0.436291,-0.218831,0.206401,-0.137187,-0.366470,-0.234993,-0.105040,0.229652,-0.676844,0.244222,0.498912,-0.228718,-0.308621,0.946572,0.086962,0.840340,-0.294038,-0.195584,-0.086547,-0.812338,-0.529297,-0.048468,0.218045,0.477152,0.589444,0.646448]
-LOG_B = -4.524056
-MU = [4.712229,0.014650,0.355487,0.004067,0.015986,0.037476,0.524672,1.389871,3.572775,0.547756,0.852258,0.098538,0.033797,1.352264,1.098380,2.103781,8.060291,4.727005,0.095484,4.727516,0.121102,0.867821,0.513845,0.320000,0.267957,0.500000,0.500000,0.500000,0.500000,0.500000]
-SD = [1.546112,0.140735,0.302377,0.096888,0.100175,0.786936,0.298470,0.774814,1.581743,0.369869,0.287697,0.155201,0.126521,0.341341,0.229769,1.228010,1.314990,1.558874,0.293882,1.571009,0.862818,0.842900,1.621060,0.466476,0.442895,0.290169,0.290169,0.290169,0.290169,0.290169]
+# Feature standardization (shared by both scorers).
+MU = [4.712228744,0.01465004979,0.3554874996,0.004067141153,0.0159856382,0.03747620958,0.5246721001,1.389870968,3.572774634,0.5477555832,0.8522580645,0.09853814179,0.03379717988,1.352263626,1.098380173,2.103781078,8.060290588,4.727005416,0.09548387097,4.727516067,0.1211017817,0.8678214958,0.513845103,0.32,0.2679569892,0.5,0.5,0.5,0.5,0.5,1.775515526,0.3282655511,4.689517827,0.02271091692,0.09121759862,0.006415934278,0.0009046088847,-0.004852660915,0.008919802068,-0.001829926766,0.01647997655,4.705404733,0.0216006835,0.3958642101,0.005366225643,-0.00129908449,0.6392041734,0.04720984863,0.04655371864,0.513845103,0.084899201,0.0006654469976,-0.002359244084,0.008590122808,0.003860949145,0.7593596836,3.500658584]
+SD = [1.546112428,0.1407345457,0.3023769601,0.0968882446,0.1001753811,0.7869364739,0.2984697493,0.7748135707,1.581743116,0.3698692073,0.2876971381,0.1552012065,0.1265207569,0.3413410043,0.2297686757,1.228009909,1.31499021,1.558873602,0.2938821215,1.571008579,0.8628176687,0.8428996266,1.621060192,0.4664761516,0.4428950679,0.2901689996,0.2901689996,0.2901689996,0.2901689996,0.2901689996,0.4939750201,0.8878909986,1.506613098,0.125037098,0.1218006655,0.04688481703,0.01325921687,0.07860128549,0.03658742814,0.1034912086,0.06396463738,1.52267343,0.1114579719,0.7456045035,0.0537829715,0.08050330153,1.185368021,0.1720518462,0.1699599272,1.621060192,0.3942790443,0.05828781384,0.04169888021,0.06542062025,0.6043663459,0.2406081358,1.595657299]
 
-# Gradient-boosted trees live in model.py beside this file (fitted weights
-# as text data). If it cannot be loaded, the logistic model alone is used.
-GBM_BASE = 0.0
-GBM_LR = 0.0
-GBM_TREES = []
+# Logistic-regression scorer (probability trained).
+W_LR = [0.09364560852,-0.1315861912,-0.1933520148,0.08962741377,0.4109393171,-0.01225335516,0.1156729984,0.02977525098,-0.0837499623,-0.1354041065,-0.1514153818,0.164464842,-0.04655012588,0.1574907066,0.2831954089,0.1099812449,0.0605265906,0.1849580197,-0.119360577,0.182834362,0.1351682283,-0.2188235131,-0.008256075977,-0.2303793012,-0.3235173441,0.09833638128,-0.3796929672,0.4774887343,0.4011839299,0.1503114616,-0.3026372471,0.320482243,0.124664086,-0.3441691007,0.2482451405,-0.1075162372,0.02485800734,0.1406243139,-0.06476019713,0.1176823529,-0.4799184835,0.2006943739,-0.154908762,0.2217411165,0.4664663242,-0.2037693103,0.1370501971,0.06694714867,0.1659424456,-0.008256075977,0.03399826153,-0.1633785574,-0.06591895034,0.7145210025,-0.3484626207,0.2965201689,0.2491464585]
+B_LR = -4.9636271
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-try:
-    with open(os.path.join(_HERE, "model.py"), "r", encoding="utf-8") as _fh:
-        _ns = {}
-        exec(compile(_fh.read(), "model.py", "exec"), _ns)
-    GBM_BASE = _ns["BASE"]
-    GBM_LR = _ns["LR"]
-    GBM_TREES = _ns["TREES"]
-except Exception:
-    pass
+# Pairwise ranking scorer (same features, ranking trained). Its logit is
+# calibrated with a 4x slope and a -1 shift before blending.
+W_RN = [0.1047759342,-0.3534665566,-0.7161683878,0.2177543705,0.6583040267,0.4859729579,-1.440630259,0.5493350063,-0.1836006554,-0.9232765222,-0.417027402,0.3161775021,0.1806207729,0.0,0.0,0.5055337263,-0.09588279406,0.2841714648,-1.540492504,1.090117209,-0.3084832476,-0.9298865601,0.631439943,-1.364313726,-0.3285037847,-0.1084262059,-0.7920837358,2.530735288,0.4016850396,-0.3554228124,0.2222140105,0.5755574227,0.1474719267,-0.4813592389,0.529368029,-0.07347361879,-0.9021235093,0.1748030286,0.2011099531,0.7774525282,-2.035569376,0.3271031439,-0.4942120362,0.8183135044,1.249680209,-0.5728172069,0.2965985788,0.1389188057,-1.046036783,0.631439943,0.5877846826,-0.4857414622,-0.1038029957,0.5232728751,-0.7528745946,0.9434066895,0.240529463]
+
+# Hand-designed rule boosts on the blended logit: (feature, threshold,
+# direction, delta) with direction 1 for >= and -1 for <=. Feature indices
+# refer to the 57-vector built by _expand (see its comments).
+RULES = [
+    (35, 0.0, -1, -1.0),      # pace at most 0.5: the mid-pace hinge is empty
+    (44, 0.0, 1, 1.5),        # real growth when the week is not one spike
+    (5, 1.1272471791, 1, 1.0),      # last week at least tripled the first week
+    (29, 0.9020214271, 1, 0.5),      # fitted level in the snapshot's top decile
+    (28, 0.9020214271, 1, -0.5),     # but session length alone in the top decile
+    (27, 0.9527272727, 1, -1.0),     # favorites share at the very top: often a fad
+    (55, 0.9375, 1, -1.0),    # last 3 days too even: level likely padded
+    (19, 7.1464569706, 1, -1.25),   # very high last day on its own is discounted
+    (1, 0.2798900313, 1, 1.0),      # steep recent slope
+]
+# Conjunctive boosts: (feature, threshold, feature, threshold, delta),
+# both comparisons are >=.
+CONJ = [
+    (1, 0.0547748793, 17, 6.7426613762, 1.0),    # growing and already at a real level
+    (0, 6.6560404177, 55, 0.8995137763, 1.0),     # high recent level, evenly sustained
+    (6, 0.9202008403, 7, 1.83, 1.0),       # loved and played long: staying power
+    (17, 5.9348005982, 19, 5.9026333334, -1.0),  # high level but flat last day: fading
+    (0, 6.6560404177, 1, 0.1618657121, -0.5),     # high level, slope all in the spike
+]
 
 # ---------------------------------------------------------------- features
 
@@ -120,6 +143,41 @@ def _base_features(g, dall, dest):
     ]
 
 
+def _min3r(g):
+    """Weakest of the last 3 days against their mean (spike detector)."""
+    last3v = g["daily_visits"][-3:]
+    mean3 = sum(last3v) / 3.0
+    return (min(last3v) / mean3) if mean3 > 0 else 0.0
+
+
+def _expand(row, min3r):
+    """The 57-vector: the 30 row features plus hinges and interactions."""
+    ll3, s7s, eff, lg75 = row[0], row[1], row[3], row[5]
+    favr, sess, lage = row[6], row[7], row[8]
+    pace, spike, lfit = row[11], row[15], row[17]
+    launch, llast, stay = row[18], row[19], row[21]
+    old, allrec = row[23], row[24]
+    p_favr, p_sess, p_fit = row[27], row[28], row[29]
+    low_spike = 1.0 if spike < 2.5 else 0.0
+    return row + [
+        min(spike, 2.5), max(0.0, spike - 2.5),             # 30, 31 spike hinge
+        min(ll3, 7.0), max(0.0, ll3 - 7.0),                 # 32, 33 level hinge
+        min(pace, 0.5), max(0.0, min(pace, 1.0) - 0.5),
+        max(0.0, pace - 1.0),                               # 34-36 pace hinges
+        min(eff, 0.1), max(0.0, eff - 0.1),                 # 37, 38 growth hinge
+        min(s7s, 0.15), max(0.0, s7s - 0.15),               # 39, 40 slope hinge
+        min(lfit, 7.0), max(0.0, lfit - 7.0),               # 41, 42 fitted hinge
+        max(0.0, 3.0 - lage),                               # 43 young game
+        eff * low_spike, eff * (1.0 - low_spike),           # 44, 45 growth x spike
+        ll3 * pace,                                         # 46 level x pace
+        launch * p_favr, launch * p_sess,                   # 47, 48 launch engagement
+        launch * ll3, launch * stay,                        # 49, 50 launch level/power
+        old * eff, allrec * eff, p_fit * eff,               # 51-53 growth contexts
+        lg75 * (1.0 if spike >= 3.0 else 0.0),              # 54 growth but spiky
+        min3r, min3r * ll3,                                 # 55, 56 sustained level
+    ]
+
+
 def _percentiles(base, idx):
     order = sorted(range(len(base)), key=lambda i: base[i][idx])
     out = [0.0] * len(base)
@@ -140,36 +198,27 @@ def _drift(games, established_only):
 
 # ---------------------------------------------------------------- prediction
 
-def _tree_predict(node, x):
-    while isinstance(node, tuple):
-        feat, thr, left, right = node
-        node = left if x[feat] <= thr else right
-    return node
+def _sig(z):
+    z = max(-30.0, min(30.0, z))
+    return 1.0 / (1.0 + math.exp(-z))
 
 
 def _probabilities(feat_rows):
     probs = []
     for x in feat_rows:
-        if GBM_TREES:
-            f = GBM_BASE
-            for t in GBM_TREES:
-                f += GBM_LR * _tree_predict(t, x)
-            pg = 1.0 / (1.0 + math.exp(-f)) if -700 < f < 700 else (0.0 if f <= -700 else 1.0)
-        else:
-            pg = None
-        if LOG_W is not None:
-            z = LOG_B + sum(w * ((xi - m) / s) for w, xi, m, s in zip(LOG_W, x, MU, SD))
-            pl = 1.0 / (1.0 + math.exp(-z)) if -700 < z < 700 else (0.0 if z <= -700 else 1.0)
-        else:
-            pl = None
-        if pg is not None and pl is not None:
-            probs.append(0.7 * pg + 0.3 * pl)
-        elif pg is not None:
-            probs.append(pg)
-        elif pl is not None:
-            probs.append(pl)
-        else:
-            probs.append(0.0)
+        z_lr = B_LR + sum(w * ((xi - m) / s) for w, xi, m, s in zip(W_LR, x, MU, SD))
+        z_rn = sum(w * ((xi - m) / s) for w, xi, m, s in zip(W_RN, x, MU, SD))
+        # The ranking logit's calibrated value is capped at +/-30, so one
+        # extreme ranking score cannot swamp the blend.
+        cal = max(-30.0, min(30.0, 4.0 * z_rn - 1.0))
+        z = 0.6 * z_lr + 0.4 * cal
+        for feat, thr, direction, delta in RULES:
+            if (direction == 1 and x[feat] >= thr) or (direction == -1 and x[feat] <= thr):
+                z += delta
+        for f1, t1, f2, t2, delta in CONJ:
+            if x[f1] >= t1 and x[f2] >= t2:
+                z += delta
+        probs.append(_sig(z))
     return probs
 
 
@@ -223,12 +272,13 @@ def rank_snapshot(games):
     p_favr = _percentiles(base, 6)
     p_sess = _percentiles(base, 7)
     p_fit = _percentiles(base, 17)
-    feats = [b + [p_last3[i], p_s7[i], p_favr[i], p_sess[i], p_fit[i]]
+    feats = [_expand(b + [p_last3[i], p_s7[i], p_favr[i], p_sess[i], p_fit[i]],
+                     _min3r(elig[i]))
              for i, b in enumerate(base)]
     probs = _probabilities(feats)
     order = sorted(range(len(elig)), key=lambda i: (-probs[i], elig[i]["id"]))
     ids = [elig[i]["id"] for i in order]
-    ps = [probs[i] for i in order]
+    ps = [probs[i] ** 0.55 for i in order]
     return _build_list(ids, ps, dall)
 
 

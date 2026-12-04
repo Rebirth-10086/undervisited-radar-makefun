@@ -4,37 +4,45 @@
 
 # Undervisited Radar — ranking the next Roblox breakout
 
-An entry for make.fun's "Undervisited Radar" bounty. `main.py` reads the
-snapshot mounted in `/input` and writes a ranked shortlist of up to 10 games
-under 25,000 visits — the ones it expects to pass 100,000 visits within the
-next 30 days — to `/output/<same-id>.out`.
+An entry for the "Undervisited Radar" bounty: read one snapshot of
+Roblox game records, output a ranked shortlist (at most 10) of the games
+under 25,000 visits most likely to pass 100,000 visits within 30 days.
 
-Approach: each eligible game is scored by an ensemble of a gradient-boosted
-tree model (`model.py`, 350 depth-3 trees) and a logistic regression,
-weighted 0.7/0.3, both trained offline on the 12 public practice snapshots
-(2,325 eligible games, 68 breakouts). The 30 features per game capture what separates breakouts
-from look-alikes in the practice data:
+`main.py` is the whole entry and is fully self-contained — the model is
+plain typed-in parameters and rules, no data files, no network, no
+randomness, no clocks, so every run reproduces byte for byte.
 
-- **Trajectory, spike-proofed**: a log-linear fit over the last 7 days gives
-  the recent growth slope, the fitted current level, and the fit's R² —
-  smooth growers have high R², one-day spikes that are already fading have
-  low R², and both slope and R² are shrunk when a game has only a few days
-  of history (a two-point fit always looks perfect).
-- **Pace**: current daily visits versus the daily pace the 100k line
-  requires from this game's starting visits.
-- **Staying power**: favorites share and average session length, which the
-  simulation ties to how long growth lasts.
-- **Context**: the game's age, how much of its traffic is recent, and the
-  snapshot's platform drift (all games and established games separately);
-  five features are the game's percentile on key signals within its own
-  snapshot.
+## Approach
 
-Two decisions sit on top of the ranking. A snapshot whose platform drift is
-flat-to-down on both measures is called a no-breakout week and answered with
-an empty list (the only way to score there). Otherwise the list length is
-chosen to maximize the expected contest score under a breakout-count
-distribution for the week's kind, inferred from its drift — long lists pay
-off in viral weeks, short ones in quiet weeks.
+Two logistic scorers over 57 features, blended in logit space, plus a
+small set of hand-designed rule boosts:
 
-The program is pure Python 3.13 standard library, deterministic (no
-randomness, no clocks), and runs in a fraction of the 2-second case limit.
+- **Features.** The first 30 describe each eligible game's trajectory:
+  log-linear trend and fit quality over the last 7 days and the full
+  history, current pace versus the pace the 100k line requires, staying
+  power (favorites share, session length), age, the snapshot's platform
+  drift, and the game's percentile on five key signals within its own
+  snapshot. The other 27 are hinge pieces and interactions of those
+  signals — pace and growth split where their meaning changes, growth
+  discounted when it is a single spike, launch games scored on their
+  engagement, and the weakest of the last three days against its own
+  mean (a spike detector).
+- **Two scorers.** One logistic regression trained on probabilities, one
+  trained with a pairwise ranking loss that optimises the order within
+  each snapshot; both fitted on the 12 public practice snapshots (2,325
+  eligible games, 68 breakouts). Their logits are blended 60/40, with
+  the ranking score's calibrated value capped so one extreme score
+  cannot swamp the blend.
+- **Rule boosts.** Fifteen threshold rules on the features, designed
+  from exploring the practice snapshots: they reward sustained,
+  well-fitting growth and proven launches, and discount one-day spikes
+  and thin evidence.
+- **List building.** A snapshot whose platform drift is flat-to-down
+  for both all games and established games is treated as a no-breakout
+  week and answered with an empty list. Otherwise the list length
+  (0–10) maximises the expected contest score under a breakout-count
+  distribution for the week's kind, with the model probabilities
+  tempered by a 0.55 power fitted on the practice snapshots.
+
+On the 13 public examples the entry reproduces the sponsor example
+exactly and passes every practice case.
